@@ -49,3 +49,20 @@ patches:
       Backport, unmodified upstream commit. Without it, a Tx event pending
       when the controller goes bus-off calls the Tx callback the bus-off
       handler already cleared (a NULL call) and gives tx_sem twice.
+
+  - path: zephyr/0004-drivers-serial-stm32-fix-double-emit-on-rx-dma-wrap.patch
+    sha256sum: 24062fa2846b74a7dfd8c0f3e8b400e4d7280039de28b14f86c62b8715674a2d
+    module: deps/zephyr
+    author: Kamil Krzyżanowski
+    email: kamnxt@kamnxt.com
+    date: 2026-08-27
+    upstreamable: true
+    merge-status: true
+    merge-commit: b593ed2abf9361205a8a76a3569d8f8fa7e4e60b
+    merge-date: 2026-09-23
+    comments: |
+      Backport, adapted to the v4.4.2 context. Without it, an RX idle flush
+      that handles a wrap of the circular DMA buffer before the DMA's
+      transfer-complete interrupt makes that interrupt report the whole
+      previous lap again: the firmware parses the last 256 received bytes
+      twice and executes commands twice.

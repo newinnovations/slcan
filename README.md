@@ -79,6 +79,7 @@ Outside it, the SDK's `setup.sh` registers the SDK in the CMake user package reg
 | `0001-drivers-can-mcan-add-tx-fifo-mode.patch`                          | Adds `CONFIG_CAN_MCAN_TX_FIFO` (enabled in `prj.conf`), so the FDCAN sends frames in the order the host queued them.              |
 | `0002-drivers-can-mcan-zero-out-rx-frame.patch`                         | Backport of upstream `1e1855620db4`: flags of a received frame no longer carry over to the next frame read in the same interrupt. |
 | `0003-drivers-can-mcan-ignore-tx-events-for-completed-tx-buffers.patch` | Backport of upstream `6cfafba540a8`: a frame completing while the controller goes bus-off no longer calls a NULL Tx callback.     |
+| `0004-drivers-serial-stm32-fix-double-emit-on-rx-dma-wrap.patch`        | Backport of upstream `b593ed2abf93`: a late DMA wrap interrupt no longer replays the last 256 received bytes as new input.        |
 
 `west patch list` shows the patches, `west patch clean` reverts them (it runs `git checkout .` and `git clean -dfx` in `deps/zephyr`, discarding any other local change there), and `west patch apply` applies them again. To change a patch, edit Zephyr in `deps/zephyr`, write that change's diff (`git -C deps/zephyr diff`, without the other patches' hunks) to its patch file, and update the file's `sha256sum` in `zephyr/patches.yml`.
 
@@ -261,6 +262,7 @@ At 1 Mbaud the serial link carries about 100 kB/s. A busy bus produces more than
 17. Zephyr 4.4.2 zeroed the received frame once per interrupt, not per frame, so flags carried over when one interrupt read several frames: a standard frame after an extended one was reported as `T`, a classic frame after a CAN FD one as `d`/`b`. Zephyr patch 0002 backports the upstream fix.
 18. In Zephyr 4.4.2, when a frame's Tx event and a bus-off were handled in the same interrupt, the bus-off handler completed every Tx buffer first, and the Tx event handler then called the cleared, NULL, callback, crashing the firmware, and gave the TX semaphore a second time. Zephyr patch 0003 backports the upstream fix.
 19. Transmit commands were answered with a bare `\r`, so hosts written for LAWICEL that wait for `z`/`Z` timed out. Frame commands are now answered with `z\r` (11-bit ID) or `Z\r` (29-bit ID), CAN FD commands included; the firmware version reported by `V` is now `03`.
+20. In bidirectional bursts between two C092RC boards, the board receiving the long CAN FD commands occasionally executed commands twice: the other board got frames twice and the host got extra `z` replies. In Zephyr 4.4.2 the UART's RX flush tracked the circular DMA buffer by event type. When an idle-line flush had already handled a wrap of the buffer, the wrap interrupt that followed reported the whole previous lap again, so the parser saw the last 256 bytes twice: a fragment (BEL), the previous command, then the current one. Zephyr patch 0004 backports the upstream fix, which reads the DMA write position on every flush. `test-boards.py` now fails on a reply that arrives while no command is pending and prints the serial trace of both boards up to the failure.
 
 ### Stack usage
 
