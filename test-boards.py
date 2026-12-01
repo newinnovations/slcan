@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -36,6 +37,7 @@ BEL = "\a"
 RESPONSE_TIMEOUT = 1.0  # seconds to wait for ACK/BEL/reply to a command
 RX_TIMEOUT = 1.0  # seconds to wait for a frame on the receiving board
 TIMESTAMP_WRAP = 60000  # firmware timestamps count ms modulo 60000
+TRACE_LINES = 40  # last serial lines per board printed after a failure (without -v)
 
 # CAN FD DLC -> payload length; DLC 0-8 are also the Classic CAN lengths
 FD_LENGTHS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64)
@@ -65,6 +67,10 @@ def show(reply: str) -> str:
     if reply == BEL:
         return "BEL"
     return repr(reply)
+
+
+def format_event(t: float, name: str, arrow: str, text: str) -> str:
+    return f"    {t:.4f} {name} {arrow} {text!r}"
 
 
 @dataclass(frozen=True)
@@ -150,13 +156,28 @@ class SlcanPort:
         self.rx_bytes = 0  # total bytes received, for diagnosing a silent board
         self.max_data_bitrate = 0  # highest accepted Y index, set by probe()
         self._line = bytearray()  # bytes since the last '\r'
+        # (arrival time, arrow, text) of the last serial lines; lines of one read share the time
+        self.trace: deque[tuple[float, str, str]] = deque(maxlen=TRACE_LINES)
+        self._frozen: list[tuple[float, str, str]] | None = None  # trace when a failure was seen
         self._stop = threading.Event()
         self._reader = threading.Thread(target=self._read_loop, name=f"{name}-rx", daemon=True)
         self._reader.start()
 
-    def _log(self, arrow: str, text: str) -> None:
+    def _log(self, arrow: str, text: str, t: float) -> None:
+        self.trace.append((t, arrow, text))
         if self.verbose:
-            print(f"    {time.monotonic():.4f} {self.name} {arrow} {text!r}")
+            print(format_event(t, self.name, arrow, text))
+
+    def freeze_trace(self) -> None:
+        """Keep the trace as it is now: traffic after a failure would push it out."""
+        if self._frozen is None:
+            self._frozen = list(self.trace)  # copy: the reader thread keeps appending
+
+    def take_trace(self) -> list[tuple[float, str, str, str]]:
+        """The frozen trace, else the current one, as (time, name, arrow, text); unfreezes."""
+        events = self._frozen if self._frozen is not None else list(self.trace)
+        self._frozen = None
+        return [(t, self.name, arrow, text) for t, arrow, text in events]
 
     def _read_loop(self) -> None:
         line = self._line
@@ -166,19 +187,20 @@ class SlcanPort:
             except (serial.SerialException, OSError) as e:
                 self.read_error = e
                 return
+            t = time.monotonic()
             self.rx_bytes += len(chunk)
             for byte in chunk:
                 if byte == 0x07:  # BEL is always sent on its own, never inside a line
-                    self._log("<-", BEL)
+                    self._log("<-", BEL, t)
                     self.responses.put(BEL)
                 elif byte == 0x0D:
-                    self._dispatch(line.decode("ascii", "replace"))
+                    self._dispatch(line.decode("ascii", "replace"), t)
                     line.clear()
                 else:
                     line.append(byte)
 
-    def _dispatch(self, line: str) -> None:
-        self._log("<-", line + "\r")
+    def _dispatch(self, line: str, t: float) -> None:
+        self._log("<-", line + "\r", t)
         if line and line[0] in FRAME_PREFIXES:
             try:
                 self.frames.put(parse_frame(line))
@@ -188,7 +210,7 @@ class SlcanPort:
             self.responses.put(line)
 
     def write(self, raw: str) -> None:
-        self._log("->", raw)
+        self._log("->", raw, time.monotonic())
         self.ser.write(raw.encode("ascii"))
 
     def response(self, timeout: float = RESPONSE_TIMEOUT) -> str:
@@ -205,6 +227,10 @@ class SlcanPort:
             raise TestFailure(msg) from None
 
     def command(self, cmd: str) -> str:
+        # Commands are lockstep: a reply already queued answers no command of ours
+        if not self.responses.empty():
+            stray = self.responses.get_nowait()
+            raise TestFailure(f"{self.name}: stray reply {show(stray)} pending before {cmd!r}")
         self.write(cmd + "\r")
         return self.response()
 
@@ -327,6 +353,16 @@ def transfer(tx: SlcanPort, rx: SlcanPort, frame: Frame) -> Frame:
     if got != frame:
         raise TestFailure(f"{tx.name}->{rx.name}: sent {frame}, received {got}")
     return got
+
+
+def board_states(bench: Bench) -> str:
+    """Status flags of both boards for a failure message, after any stray replies."""
+    parts = []
+    for p in bench.ports:
+        replies, _ = p.drain()
+        stray = f" (after stray replies {', '.join(show(r) for r in replies)})" if replies else ""
+        parts.append(f"{p.name} F{p.status():02X}{stray}")
+    return ", ".join(parts)
 
 
 def expect_flags(port: SlcanPort, allowed: int = 0, required: int = 0) -> int:
@@ -544,17 +580,20 @@ def stream_seq(frame: Frame | str, make: Callable[[int], Frame]) -> int | None:
     return seq if make(seq) == frame else None
 
 
-def received_seqs(rx: SlcanPort, make: Callable[[int], Frame], first: Frame) -> str:
-    """Sequence numbers of `first` and every frame still arriving after it, as
-    ranges ('?' for a foreign frame). After a mismatch at frame k, "k-1 - n-1"
-    is one duplicate in an otherwise complete stream; "k-1 - n-2" is a stream
-    running one frame behind that never delivers its last frame."""
-    frames: list[Frame | str] = [first]
+def collect_frames(rx: SlcanPort) -> list[Frame | str]:
+    """Every frame queued or still arriving at rx, until none arrives for RX_TIMEOUT."""
+    frames: list[Frame | str] = []
     while True:
         try:
             frames.append(rx.frames.get(timeout=RX_TIMEOUT))
         except queue.Empty:
-            break
+            return frames
+
+
+def seq_ranges(frames: list[Frame | str], make: Callable[[int], Frame]) -> str:
+    """Sequence numbers of burst frames as ranges ('?' for a foreign frame). After a
+    mismatch at frame k, "k-1 - n-1" is one duplicate in an otherwise complete stream;
+    "k-1 - n-2" is a stream running one frame behind that never delivers its last frame."""
     seqs = [stream_seq(f, make) for f in frames]
     parts: list[str] = []
     i = 0
@@ -569,7 +608,7 @@ def received_seqs(rx: SlcanPort, make: Callable[[int], Frame], first: Frame) -> 
             j += 1
         parts.append(str(start) if i == j else f"{start}-{seqs[j]}")
         i = j + 1
-    return " ".join(parts)
+    return " ".join(parts) or "nothing"
 
 
 def run_burst(
@@ -582,8 +621,15 @@ def run_burst(
     errors: list[BaseException] = []
 
     def pump(tx: SlcanPort, make: Callable[[int], Frame]) -> None:
+        seq = 0
         try:
-            retries[tx.name] = sum(tx.send(make(seq), retry=True) for seq in range(n))
+            retries[tx.name] = 0
+            for seq in range(n):
+                retries[tx.name] += tx.send(make(seq), retry=True)
+        except TestFailure as e:
+            for p in bench.ports:
+                p.freeze_trace()
+            errors.append(TestFailure(f"{e} (frame {seq})"))
         except BaseException as e:
             errors.append(e)
 
@@ -595,18 +641,36 @@ def run_burst(
         t.join()
     elapsed = time.monotonic() - start
     if errors:
-        raise errors[0]
+        if not isinstance(errors[0], TestFailure):
+            raise errors[0]
+        # A duplicate in a received stream tells a repeated command from a repeated reply
+        received = "; ".join(
+            f"{rx.name} received {seq_ranges(collect_frames(rx), make)}" for _, rx, make in streams
+        )
+        raise TestFailure(f"{errors[0]}; {received}; {board_states(bench)}")
 
     for tx, rx, make in streams:
         for seq in range(n):
             got, expected = rx.receive(), make(seq)
             if got != expected:
-                rest = received_seqs(rx, make, got)
-                flags = ", ".join(f"{p.name} F{p.status():02X}" for p in bench.ports)
+                rest = seq_ranges([got, *collect_frames(rx)], make)
                 raise TestFailure(
                     f"{tx.name}->{rx.name} frame {seq}: received {got}, expected {expected}; "
-                    f"from there on received {rest}, expected {seq}-{n - 1}; {flags}"
+                    f"from there on received {rest}, expected {seq}-{n - 1}; {board_states(bench)}"
                 )
+
+    # A repeated last command or reply surfaces only after the streams are complete
+    time.sleep(0.05)
+    make_for = {tx.name: make for tx, _, make in streams} | {rx.name: make for _, rx, make in streams}
+    stray = []
+    for p in bench.ports:
+        replies, frames = p.drain()
+        if replies:
+            stray.append(f"{p.name} replies {', '.join(show(r) for r in replies)}")
+        if frames:
+            stray.append(f"{p.name} frames {seq_ranges(frames, make_for[p.name])}")
+    if stray:
+        raise TestFailure(f"after the burst: stray {'; '.join(stray)}; {board_states(bench)}")
     for p in bench.ports:
         expect_flags(p, allowed=F_TX_FULL)  # BEL retries are fine, drops/errors are not
 
@@ -801,6 +865,11 @@ def main() -> int:
             except TestFailure as e:
                 failed.append(name)
                 print(f"FAIL {name}: {e}")
+                if not args.verbose:
+                    # Both boards in time order: shows which command, reply and frame came first
+                    events = sorted(ev for p in bench.ports for ev in p.take_trace())
+                    for event in events:
+                        print(format_event(*event))
             except Exception:
                 failed.append(name)
                 print(f"FAIL {name}:")
