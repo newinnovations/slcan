@@ -188,6 +188,50 @@ On each board, the round trip minus the UART time is nearly the same for both fr
 
 A host that streams commands without waiting for each ACK is no longer limited by USB latency. It is then limited by the 1 Mbaud serial link (about 4,500 Classic or 740 CAN FD command lines per second) or by the CAN bus (about 4,300 Classic 8-byte frames per second at 500 kbit/s), whichever is slower. The test script does not measure this.
 
+### Monitor a bus
+
+`can-monitor.py` prints the frames that one board receives. Flash the board, connect it to the bus, and run:
+
+```sh
+./can-monitor.py                                        # /dev/ttyACM0, 500 kbit/s, FD data 2 Mbit/s, listen-only
+./can-monitor.py --port /dev/ttyACM1 --bitrate 250000   # another board and nominal bitrate
+./can-monitor.py --ack                                  # normal mode: the board ACKs frames
+```
+
+As with `test-boards.py`, `uv` provides `pyserial`. Ctrl-C stops the monitor. The script never transmits frames.
+
+| Option               | Default        | Meaning                                                                                          |
+| -------------------- | -------------- | ------------------------------------------------------------------------------------------------ |
+| `--port`             | `/dev/ttyACM0` | Serial port of the board                                                                         |
+| `--baud`             | `1000000`      | Serial link speed                                                                                |
+| `--bitrate`          | `500000`       | Nominal bitrate in bit/s: one of the `S0`-`S8` rates, 10000 to 1000000                           |
+| `--data-bitrate`     | `2000000`      | CAN FD data-phase bitrate in bit/s: one of the `Y0`-`Y5` rates; 5000000 works only on the H7S3L8 |
+| `--ack` / `--no-ack` | `--no-ack`     | Open in normal mode (`O`) or listen-only (`L`)                                                   |
+
+By default the board opens listen-only: it sends no ACKs and no error frames, so a wrong `--bitrate` cannot disturb the bus. Use `--ack` when the board must acknowledge frames, for example when it is the only other node on the bus. Without an ACK the sender retransmits each frame, and the monitor prints every retransmission (see [Listen-only](#listen-only-l)).
+
+Each received frame is one line:
+
+```text
+2026-12-21T11:33:30.112+01:00  59.999  CAN     0x1ABCDEF0  [ 8]  01 02 03 04 05 06 07 08
+2026-12-21T11:33:30.113+01:00   0.010  RTR     0x7FF       [ 3]
+2026-12-21T11:33:30.113+01:00   0.032  FD      0x123       [12]  11 11 11 11 11 11 11 11 11 11 11 11
+2026-12-21T11:33:30.113+01:00   0.048  FD+BRS  0x123       [ 0]
+```
+
+| Column     | Meaning                                                                                           |
+| ---------- | ------------------------------------------------------------------------------------------------- |
+| Host time  | When the frame's serial bytes reached the host                                                    |
+| Board time | Firmware receive timestamp in seconds; wraps at 60 s (see [Timestamps](#timestamps-z))            |
+| Type       | `CAN` (Classic data), `RTR` (Classic remote), `FD`, or `FD+BRS` (CAN FD with bitrate switching)   |
+| Identifier | 3 hex digits for an 11-bit ID, 8 for a 29-bit ID                                                  |
+| `[n]`      | Payload length in bytes; for `RTR` the requested length                                           |
+| Payload    | Data bytes in hex                                                                                 |
+
+Malformed lines and BEL bytes from the board go to stderr; monitoring continues. The monitor does not read `F`, so frames the firmware drops on a busy bus (see [Serial throughput](#serial-throughput)) are not reported.
+
+On start, the script sends `V` and discards all serial input up to the reply, so a board left open with traffic on the bus does not confuse it. It then closes the channel if it is open (`C`), sets the bitrates (`S`, `Y`), turns timestamps on (`Z1`), and opens the channel (`L` or `O`). On exit, it closes the channel and turns timestamps off (`Z0`), as after a reset. The firmware cannot report its settings, so the bitrates stay at the values given. A serial error, a missing reply, or a rejected command (for example `Y5` on the C092RC) ends the script with exit code 2.
+
 ## Firmware behavior
 
 ### Status flags (`F`)
